@@ -3,15 +3,15 @@ extends Node
 const PORT := 27631
 const DISCOVERY_PORT := 27632
 const DISCOVERY_TAG := "lucid-lan-discovery-v1"
+const DISCOVERY_MULTICAST := "239.255.107.31"
 const DISCOVERY_INTERVAL := 1.25
 const DISCOVERY_EXPIRY_MS := 4500
-const PROTOCOL := 3
-const WALL_LAYER := 1 << 19
-const MIN_ZONE_RADIUS := 8.0
-const MAX_ZONE_RADIUS := 48.0
-const CHUNK_WIDTH := 16.0
+const PROTOCOL := 5
 const MAX_EDITS := 8192
 const SEND_INTERVAL := 1.0 / 15.0
+const INVENTORY_SAVE_INTERVAL := 5.0
+const INVENTORY_DIR := "user://lucid_lan_inventories"
+const INVENTORY_NODES := ["Inventory", "Hotbar", "Equipment", "FusionSource", "FusionResult"]
 const REGISTER_KEYS := [
 	"world_seed", "dimension", "divine", "wrath", "upside_down",
 	"in_challenge", "in_ending", "in_torus", "challenge_attempts_remaining",
@@ -31,13 +31,12 @@ var world: Node
 var save_manager: Node
 var peer: ENetMultiplayerPeer
 var hosting := false
+var auto_host_suppressed := false
 var playable := false
 var loading := false
 var follow_world := false
 var epoch := 0
 var loaded_epoch := 0
-var radius := MAX_ZONE_RADIUS
-var center := Vector3.ZERO
 var host_position := Vector3.ZERO
 var world_config: Dictionary = {}
 var avatars: Dictionary = {}
@@ -49,14 +48,20 @@ var last_edit_time: Dictionary = {}
 var block_types: Dictionary = {}
 var edits: Dictionary = {}
 var pending_edits: Dictionary = {}
+var host_edits_by_dimension: Dictionary = {}
 var applying_edit := false
-var walls: StaticBody3D
-var prior_wall_mask := false
+var guest_inventory_key := ""
+var guest_inventory_live := false
+var guest_inventory_cache_key := ""
+var guest_inventory_cache: Dictionary = {}
+var inventory_save_pending := false
+var inventory_save_timer := 0.0
+var host_arrow: Node2D
 var send_timer := 0.0
 var connect_deadline := 0
 var host_suspended := false
 var restore_mouse_capture := false
-var panel: Window
+var panel: ColorRect
 var address: LineEdit
 var local_ip_label: Label
 var discovered_hosts_label: Label
@@ -65,14 +70,15 @@ var discovery_host: PacketPeerUDP
 var discovery_client: PacketPeerUDP
 var discovery_nonce := ""
 var discovery_timer := 0.0
+var discovery_started_ms := 0
 var discovered_hosts: Dictionary = {}
 var status: Label
-var zone_size: SpinBox
 var host_button: Button
 var join_button: Button
 var disconnect_button: Button
 var back_button: Button
 var menu_entry: Button
+var suspended_menu: Control
 
 
 func _ready() -> void:
@@ -97,6 +103,7 @@ func _attach() -> void:
 	multiplayer.connection_failed.connect(_connection_failed)
 	multiplayer.server_disconnected.connect(_server_disconnected)
 	_build_panel()
+	_build_host_arrow()
 	_add_menu_entry("UI/MainMenu")
 	_add_menu_entry("UI/GameMenu")
 	print("Lucid LAN loaded. Open LAN Multiplayer from the title or pause menu.")
@@ -120,32 +127,38 @@ func _add_menu_entry(path: NodePath) -> void:
 
 
 func _build_panel() -> void:
-	panel = Window.new()
-	panel.title = "LAN Multiplayer"
+	panel = ColorRect.new()
+	panel.name = "LanMultiplayerOverlay"
+	panel.color = Color(0, 0, 0, 0.65)
+	# The title menu's background draws at z-index 1 in the same canvas.
+	panel.z_index = 10
+	panel.process_mode = Node.PROCESS_MODE_ALWAYS
+	panel.mouse_filter = Control.MOUSE_FILTER_STOP
+	panel.theme = Theme.new()
+	panel.theme.default_font_size = 8
 	panel.visible = false
-	panel.transient = true
-	panel.exclusive = true
-	panel.unresizable = true
-	panel.close_requested.connect(_close_panel)
-	panel.window_input.connect(_panel_input)
-	add_child(panel)
+	main.get_node("UI").add_child(panel)
+	panel.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var center_panel := CenterContainer.new()
+	panel.add_child(center_panel)
+	center_panel.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var card := PanelContainer.new()
+	card.custom_minimum_size = Vector2(280, 208)
+	center_panel.add_child(card)
 	var margin := MarginContainer.new()
-	margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT, Control.PRESET_MODE_MINSIZE, 12)
-	panel.add_child(margin)
+	for side in ["left", "top", "right", "bottom"]:
+		margin.add_theme_constant_override("margin_" + side, 10)
+	card.add_child(margin)
 	var controls := VBoxContainer.new()
 	margin.add_child(controls)
+	var heading := Label.new()
+	heading.text = "LAN Multiplayer"
+	heading.add_theme_font_size_override("font_size", 9)
+	controls.add_child(heading)
 	address = LineEdit.new()
 	address.placeholder_text = "Host IPv4 address or hostname"
 	address.text = "127.0.0.1"
 	controls.add_child(address)
-	zone_size = SpinBox.new()
-	zone_size.prefix = "Zone half-width "
-	zone_size.suffix = "blocks"
-	zone_size.min_value = MIN_ZONE_RADIUS
-	zone_size.max_value = MAX_ZONE_RADIUS
-	zone_size.value = radius
-	zone_size.value_changed.connect(_resize_zone)
-	controls.add_child(zone_size)
 	var buttons := HBoxContainer.new()
 	controls.add_child(buttons)
 	host_button = _add_button(buttons, "Host", _host)
@@ -169,6 +182,7 @@ func _build_panel() -> void:
 	local_ip_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	network_info.add_child(local_ip_label)
 	discovered_hosts_label = Label.new()
+	discovered_hosts_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	network_info.add_child(discovered_hosts_label)
 	discovered_hosts_list = VBoxContainer.new()
 	network_info.add_child(discovered_hosts_list)
@@ -184,19 +198,22 @@ func _add_button(row: HBoxContainer, title: String, action: Callable) -> Button:
 
 
 func _open_panel(entry: Button = null) -> void:
-	if panel.visible or not main.get("loaded"):
+	if panel.visible:
 		return
 	menu_entry = entry
-	if peer == null or hosting:
-		_update_zone_limit(peer == null)
 	_update_menu_controls()
 	_refresh_local_ips()
+	var source_path := "UI/GameMenu" if playable else "UI/MainMenu"
+	var source_menu: Control = main.get_node_or_null(source_path)
+	if source_menu != null and source_menu.get("active") == true:
+		suspended_menu = source_menu
+		suspended_menu.deactivate()
 	var mouse_handler := get_tree().root.get_node_or_null("MouseHandler")
 	restore_mouse_capture = mouse_handler != null and mouse_handler.captured
 	if mouse_handler != null:
 		mouse_handler.release()
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
-	panel.popup_centered(Vector2i(290, 208))
+	panel.show()
 	if address.visible:
 		address.grab_focus()
 	else:
@@ -208,7 +225,6 @@ func _update_menu_controls() -> void:
 	address.visible = can_join
 	join_button.visible = can_join
 	host_button.visible = playable and peer == null
-	zone_size.visible = host_button.visible or hosting
 	disconnect_button.visible = peer != null
 	discovered_hosts_label.visible = can_join
 	discovered_hosts_list.visible = can_join
@@ -217,7 +233,7 @@ func _update_menu_controls() -> void:
 func _refresh_local_ips() -> void:
 	var addresses := PackedStringArray()
 	for ip in IP.get_local_addresses():
-		if ip.is_valid_ip_address() and ":" not in ip and not ip.begins_with("127."):
+		if _is_lan_ipv4(ip):
 			addresses.append(ip)
 	if addresses.is_empty():
 		local_ip_label.text = "This computer has no LAN IPv4 address"
@@ -226,16 +242,12 @@ func _refresh_local_ips() -> void:
 		local_ip_label.text = "%s\n%s" % [heading, "\n".join(addresses)]
 
 
-func _panel_input(event: InputEvent) -> void:
-	if event.is_action_pressed("ui_cancel") or (
-		event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_F8
-	):
-		panel.set_input_as_handled()
-		_close_panel()
-
-
 func _input(event: InputEvent) -> void:
 	if panel == null or not main.get("loaded"):
+		return
+	if panel.visible and (event.is_action_pressed("ui_cancel") or event.is_action_pressed("back") or event.is_action_pressed("pause")):
+		get_viewport().set_input_as_handled()
+		_close_panel()
 		return
 	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_F8:
 		get_viewport().set_input_as_handled()
@@ -248,6 +260,9 @@ func _input(event: InputEvent) -> void:
 func _close_panel() -> void:
 	panel.hide()
 	_stop_discovery_scan()
+	if is_instance_valid(suspended_menu) and suspended_menu.is_visible_in_tree():
+		suspended_menu.activate()
+	suspended_menu = null
 	if is_instance_valid(menu_entry) and menu_entry.is_visible_in_tree():
 		menu_entry.grab_focus()
 	menu_entry = null
@@ -266,23 +281,6 @@ func _status(message: String) -> void:
 	print("Lucid LAN: ", message)
 
 
-func _resize_zone(value: float) -> void:
-	if peer == null or hosting:
-		radius = value
-
-
-func _update_zone_limit(use_maximum: bool) -> void:
-	var render_distance: float = world.instance_radius
-	var corner_factor := sqrt(3.0) if render_distance <= 112.0 else sqrt(4.25)
-	# The voxel engine excludes chunk origins exactly on its radius.
-	var chunk_steps := ceilf(render_distance / (CHUNK_WIDTH * corner_factor)) - 1.0
-	var limit := clampf(chunk_steps * CHUNK_WIDTH, MIN_ZONE_RADIUS, MAX_ZONE_RADIUS)
-	zone_size.max_value = limit
-	if use_maximum:
-		zone_size.value = limit
-	radius = minf(zone_size.value, limit)
-
-
 func _host() -> void:
 	if peer != null or not playable:
 		_status("Load a world and disconnect any existing session before hosting.")
@@ -295,7 +293,6 @@ func _host() -> void:
 	peer = server
 	hosting = true
 	creature_choices[1] = randi_range(0, CREATURE_MODELS.size() - 1)
-	_update_zone_limit(false)
 	multiplayer.multiplayer_peer = peer
 	_start_discovery_host()
 	_publish_world()
@@ -341,8 +338,12 @@ func _disconnect() -> void:
 
 
 func _end_session(message: String) -> void:
+	_save_guest_inventory()
+	guest_inventory_live = false
+	guest_inventory_key = ""
+	if peer != null and (playable or loading or follow_world):
+		auto_host_suppressed = true
 	_clear_presence()
-	_remove_walls()
 	if discovery_host != null:
 		discovery_host.close()
 		discovery_host = null
@@ -358,9 +359,9 @@ func _end_session(message: String) -> void:
 	epoch = 0
 	loaded_epoch = 0
 	connect_deadline = 0
-	edits.clear()
-	pending_edits.clear()
-	zone_size.editable = true
+	edits = {}
+	pending_edits = {}
+	host_edits_by_dimension.clear()
 	_status(message)
 
 
@@ -368,6 +369,27 @@ func _start_discovery_host() -> void:
 	var socket := PacketPeerUDP.new()
 	if socket.bind(DISCOVERY_PORT, "0.0.0.0") == OK:
 		discovery_host = socket
+		for adapter in IP.get_local_interfaces():
+			for ip in adapter.addresses:
+				if _is_lan_ipv4(ip):
+					socket.join_multicast_group(DISCOVERY_MULTICAST, adapter.name)
+					break
+
+
+func _is_lan_ipv4(ip: String) -> bool:
+	return ip.is_valid_ip_address() and ":" not in ip and not ip.begins_with("127.")
+
+
+func _discovery_targets() -> PackedStringArray:
+	var targets := PackedStringArray(["255.255.255.255", DISCOVERY_MULTICAST, "127.0.0.1"])
+	# Limited broadcast can follow the wrong adapter. Also probe each local /24
+	# broadcast address, which covers common home LANs and routes by subnet.
+	for ip in IP.get_local_addresses():
+		if _is_lan_ipv4(ip):
+			var broadcast := ip.get_slice(".", 0) + "." + ip.get_slice(".", 1) + "." + ip.get_slice(".", 2) + ".255"
+			if broadcast not in targets:
+				targets.append(broadcast)
+	return targets
 
 
 func _stop_discovery_scan() -> void:
@@ -395,11 +417,12 @@ func _poll_discovery(delta: float) -> void:
 		discovery_client = socket
 		discovery_nonce = "%08x%08x" % [randi(), randi()]
 		discovery_timer = 0.0
+		discovery_started_ms = Time.get_ticks_msec()
 	discovery_timer -= delta
 	if discovery_timer <= 0.0:
 		discovery_timer = DISCOVERY_INTERVAL
 		var query := JSON.stringify([DISCOVERY_TAG, discovery_nonce]).to_utf8_buffer()
-		for target in ["255.255.255.255", "127.0.0.1"]:
+		for target in _discovery_targets():
 			if discovery_client.set_dest_address(target, DISCOVERY_PORT) == OK:
 				discovery_client.put_packet(query)
 	_read_discovery_replies()
@@ -408,7 +431,12 @@ func _poll_discovery(delta: float) -> void:
 		if now - int(discovered_hosts[ip].seen) >= DISCOVERY_EXPIRY_MS:
 			discovered_hosts[ip].button.queue_free()
 			discovered_hosts.erase(ip)
-	discovered_hosts_label.text = "Nearby hosts" if not discovered_hosts.is_empty() else "Searching for nearby hosts…"
+	if not discovered_hosts.is_empty():
+		discovered_hosts_label.text = "Nearby hosts"
+	elif now - discovery_started_ms < DISCOVERY_EXPIRY_MS:
+		discovered_hosts_label.text = "Searching for nearby hosts…"
+	else:
+		discovered_hosts_label.text = "No nearby hosts yet. Enter the host IP to join directly."
 
 
 func _respond_to_discovery() -> void:
@@ -494,9 +522,19 @@ func _reject(reason: String) -> void:
 
 
 func _world_quit() -> void:
+	_save_guest_inventory()
+	guest_inventory_live = false
 	playable = false
+	if panel.visible:
+		suspended_menu = null
+		_close_panel()
 	_clear_avatars()
-	_remove_walls()
+	var title_menu: Control = main.get_node_or_null("UI/MainMenu")
+	if title_menu != null and title_menu.visible:
+		if peer != null:
+			_end_session("World closed. LAN session ended.")
+		auto_host_suppressed = false
+		return
 	if hosting:
 		_suspend_world.rpc()
 
@@ -512,12 +550,13 @@ func _world_playable() -> void:
 		_enter_host_world.call_deferred(epoch)
 	elif peer == null and not loading:
 		follow_world = false
+		var register: Resource = save_manager.loaded_file_register
+		if not auto_host_suppressed and register != null and not register.get_data("lan_guest_world", false):
+			_host()
 
 
 func _publish_world() -> void:
 	epoch += 1
-	edits.clear()
-	pending_edits.clear()
 	world_config.clear()
 	var register: Resource = save_manager.loaded_file_register
 	for key in REGISTER_KEYS:
@@ -525,6 +564,13 @@ func _publish_world() -> void:
 		if value != null:
 			world_config[key] = value
 	world_config["dimension"] = int(world.current_dimension)
+	world_config["lan_world_id"] = str(register.get_data("uuid", ""))
+	var dimension_key := "%s/%s" % [world_config["lan_world_id"], world_config["dimension"]]
+	# The base game regenerates these dimensions when the host enters them.
+	if int(world.current_dimension) in [4, 5, 6, 9] or not host_edits_by_dimension.has(dimension_key):
+		host_edits_by_dimension[dimension_key] = {"edits": {}, "pending": {}}
+	edits = host_edits_by_dimension[dimension_key].edits
+	pending_edits = host_edits_by_dimension[dimension_key].pending
 	host_position = player.global_position
 	for id in positions:
 		positions[id] = host_position
@@ -532,7 +578,7 @@ func _publish_world() -> void:
 
 
 func _send_world(id: int) -> void:
-	_offer_world.rpc_id(id, epoch, world_config, host_position, radius)
+	_offer_world.rpc_id(id, epoch, world_config, host_position)
 	var batch: Dictionary = {}
 	for cell in edits:
 		batch[cell] = edits[cell]
@@ -552,17 +598,14 @@ func _suspend_world() -> void:
 
 
 @rpc("authority", "call_remote", "reliable")
-func _offer_world(new_epoch: int, config: Dictionary, spawn: Vector3, half_width: float) -> void:
+func _offer_world(new_epoch: int, config: Dictionary, spawn: Vector3) -> void:
 	if new_epoch <= epoch or not spawn.is_finite():
 		return
 	epoch = new_epoch
 	world_config = config
 	host_position = spawn
-	center = spawn
-	radius = clampf(half_width, MIN_ZONE_RADIUS, MAX_ZONE_RADIUS)
 	follow_world = true
 	connect_deadline = 0
-	zone_size.editable = false
 	pending_edits.clear()
 	_close_panel()
 	if not loading:
@@ -573,7 +616,7 @@ func _enter_host_world(target_epoch: int) -> void:
 	if peer == null or hosting or loading or target_epoch != epoch:
 		return
 	loading = true
-	_status("Loading the host's zone…")
+	_status("Loading the host's world…")
 	if playable:
 		await main.quit_game(false, false)
 	if peer == null:
@@ -586,8 +629,16 @@ func _enter_host_world(target_epoch: int) -> void:
 		if world_config.has(key):
 			register.set_data(key, world_config[key])
 	register.set_data("title", "LAN session")
+	register.set_data("lan_guest_world", true)
 	register.set_data("progression_disabled", true)
+	var world_id: String = world_config.get("lan_world_id", "")
+	guest_inventory_key = world_id.sha256_text() if not world_id.is_empty() else ""
+	var saved_inventory := _load_guest_inventory()
+	for key in saved_inventory:
+		save_manager.loaded_file.data[key] = saved_inventory[key]
 	save_manager.load_file(register, false)
+	guest_inventory_live = not guest_inventory_key.is_empty()
+	inventory_save_timer = 0.0
 	player.global_position = host_position
 	player.velocity = Vector3.ZERO
 	main.get_node("UI/MainMenu").deactivate()
@@ -602,7 +653,99 @@ func _enter_host_world(target_epoch: int) -> void:
 	if epoch != loaded_epoch:
 		_enter_host_world.call_deferred(epoch)
 	else:
-		_status("Joined. Stay within the host's zone.")
+		_status("Joined the host's world.")
+
+
+func _load_guest_inventory() -> Dictionary:
+	if guest_inventory_key.is_empty():
+		return {}
+	if guest_inventory_key == guest_inventory_cache_key:
+		return guest_inventory_cache.duplicate(true)
+	var file := FileAccess.open(INVENTORY_DIR.path_join(guest_inventory_key + ".dat"), FileAccess.READ)
+	var data: Variant = file.get_var(false) if file != null else null
+	if data is Dictionary:
+		return data
+	return {}
+
+
+func _save_guest_inventory() -> void:
+	if not guest_inventory_live or not is_instance_valid(player) or not is_instance_valid(save_manager):
+		return
+	var snapshot: Resource = save_manager.loaded_file.get_script().new()
+	for node_name in INVENTORY_NODES:
+		player.get_node("%" + node_name).preserve_save(snapshot, "player")
+	snapshot.set_data("node/player/held_item_index", player.held_item_index, true)
+	if guest_inventory_cache_key != guest_inventory_key or guest_inventory_cache != snapshot.data:
+		guest_inventory_cache_key = guest_inventory_key
+		guest_inventory_cache = snapshot.data
+		inventory_save_pending = true
+	if inventory_save_pending:
+		_write_guest_inventory()
+
+
+func _write_guest_inventory() -> void:
+	var directory := ProjectSettings.globalize_path(INVENTORY_DIR)
+	var error := DirAccess.make_dir_recursive_absolute(directory)
+	if error == OK:
+		var path := directory.path_join(guest_inventory_cache_key + ".dat")
+		var temporary := path + ".tmp"
+		var file := FileAccess.open(temporary, FileAccess.WRITE)
+		if file == null:
+			error = FileAccess.get_open_error()
+		else:
+			var stored := file.store_var(guest_inventory_cache, false)
+			file.close()
+			error = DirAccess.rename_absolute(temporary, path) if stored else ERR_CANT_CREATE
+	if error == OK:
+		inventory_save_pending = false
+	else:
+		push_warning("Lucid LAN could not save guest inventory: %s" % error_string(error))
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_CLOSE_REQUEST:
+		_save_guest_inventory()
+
+
+func _build_host_arrow() -> void:
+	var anchor := Control.new()
+	anchor.name = "LanHostIndicator"
+	anchor.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	main.get_node("UI").add_child(anchor)
+	anchor.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
+	anchor.position.y = 18.0
+	host_arrow = Node2D.new()
+	host_arrow.hide()
+	anchor.add_child(host_arrow)
+	var outline := Polygon2D.new()
+	outline.polygon = PackedVector2Array([Vector2(0, -7), Vector2(5, 5), Vector2(0, 2), Vector2(-5, 5)])
+	outline.color = Color("#142629")
+	host_arrow.add_child(outline)
+	var arrow := Polygon2D.new()
+	arrow.polygon = PackedVector2Array([Vector2(0, -5), Vector2(3, 3), Vector2(0, 1), Vector2(-3, 3)])
+	arrow.color = Color("#91eff2")
+	host_arrow.add_child(arrow)
+
+
+func _update_host_arrow() -> void:
+	if host_arrow == null:
+		return
+	host_arrow.visible = peer != null and not hosting and playable and not loading and not host_suspended and loaded_epoch == epoch
+	if not host_arrow.visible:
+		return
+	var offset := host_position - player.global_position
+	var camera := player.get_viewport().get_camera_3d()
+	var right := camera.global_basis.x if camera != null else player.get_node("%RotationPivot").global_basis.x as Vector3
+	right.y = 0.0
+	if right.is_zero_approx():
+		return
+	right = right.normalized()
+	var forward := Vector3.UP.cross(right)
+	var direction := Vector2(offset.dot(right), -offset.dot(forward))
+	if direction.length_squared() < 0.01:
+		direction = Vector2(0, -signf(offset.y))
+	if not direction.is_zero_approx():
+		host_arrow.rotation = direction.angle() + PI / 2.0
 
 
 func _physics_process(delta: float) -> void:
@@ -613,103 +756,41 @@ func _physics_process(delta: float) -> void:
 		return
 	if not playable or loading:
 		return
-	if not hosting and loaded_epoch == epoch and int(world.current_dimension) == int(world_config.get("dimension", -1)):
-		_update_walls()
-		_keep_inside_zone()
-		_flush_edits()
 	send_timer += delta
 	if send_timer < SEND_INTERVAL:
 		return
 	send_timer = 0.0
 	var yaw: float = player.get_node("%RotationPivot").global_rotation.y
 	if hosting:
-		_update_zone_limit(false)
+		_flush_edits()
 		host_position = player.global_position
 		var poses: Dictionary = {1: [host_position, yaw, creature_choices[1]]}
 		for id in positions:
-			if _inside(positions[id], host_position, radius):
-				poses[id] = [positions[id], angles[id], creature_choices[id]]
-			else:
-				_drop_avatar(id, false)
+			poses[id] = [positions[id], angles[id], creature_choices[id]]
 		for id in positions:
-			_snapshot.rpc_id(id, epoch, radius, poses)
+			_snapshot.rpc_id(id, epoch, poses)
 		_show_poses(poses)
-	elif loaded_epoch == epoch and not player.disabled:
-		_guest_pose.rpc_id(1, epoch, player.global_position, yaw)
+	elif loaded_epoch == epoch and int(world.current_dimension) == int(world_config.get("dimension", -1)):
+		_flush_edits()
+		if not player.disabled:
+			_guest_pose.rpc_id(1, epoch, player.global_position, yaw)
 
 
 @rpc("any_peer", "call_remote", "unreliable_ordered", 1)
 func _guest_pose(world_epoch: int, position: Vector3, yaw: float) -> void:
 	var id := multiplayer.get_remote_sender_id()
 	if hosting and playable and world_epoch == epoch and positions.has(id) and position.is_finite() and is_finite(yaw):
-		if _inside(position, player.global_position, radius + 1.0):
-			positions[id] = position
-			angles[id] = yaw
+		positions[id] = position
+		angles[id] = yaw
 
 
 @rpc("authority", "call_remote", "unreliable_ordered", 1)
-func _snapshot(world_epoch: int, half_width: float, poses: Dictionary) -> void:
+func _snapshot(world_epoch: int, poses: Dictionary) -> void:
 	if world_epoch != epoch or not poses.has(1):
 		return
 	host_position = poses[1][0]
-	center = host_position
-	radius = clampf(half_width, MIN_ZONE_RADIUS, MAX_ZONE_RADIUS)
 	if playable and not loading and loaded_epoch == epoch:
 		_show_poses(poses)
-
-
-func _inside(point: Vector3, zone_center: Vector3, half_width: float) -> bool:
-	var offset := (point - zone_center).abs()
-	return maxf(offset.x, maxf(offset.y, offset.z)) <= half_width
-
-
-func _update_walls() -> void:
-	if walls == null:
-		walls = StaticBody3D.new()
-		walls.collision_layer = WALL_LAYER
-		walls.collision_mask = 0
-		main.add_child(walls)
-		prior_wall_mask = (player.collision_mask & WALL_LAYER) != 0
-		player.collision_mask |= WALL_LAYER
-		for index in range(6):
-			var collider := CollisionShape3D.new()
-			collider.shape = BoxShape3D.new()
-			walls.add_child(collider)
-	walls.global_position = center
-	for index in range(6):
-		var axis := index / 2
-		var collider: CollisionShape3D = walls.get_child(index)
-		var size := Vector3.ONE * (radius * 2.0 + 2.0)
-		var offset := Vector3.ZERO
-		size[axis] = 1.0
-		offset[axis] = (radius + 0.5) * (-1.0 if index % 2 == 0 else 1.0)
-		if collider.shape.size != size:
-			collider.shape.size = size
-		collider.position = offset
-
-
-func _keep_inside_zone() -> void:
-	var bounds := Vector3.ONE * (radius - 1.5)
-	var at := player.global_position
-	var corrected := at.clamp(center - bounds, center + bounds)
-	if corrected.is_equal_approx(at):
-		return
-	if at.distance_to(center) > radius * 2.0 or not world.is_position_loaded(corrected) or world.is_block_solid_at(corrected):
-		corrected = host_position
-	player.global_position = corrected
-	for axis in range(3):
-		if not is_equal_approx(corrected[axis], at[axis]):
-			player.velocity[axis] = 0.0
-	player.reset_physics_interpolation()
-
-
-func _remove_walls() -> void:
-	if is_instance_valid(walls):
-		walls.collision_layer = 0
-		walls.queue_free()
-		walls = null
-		if not prior_wall_mask:
-			player.collision_mask &= ~WALL_LAYER
 
 
 func _show_poses(poses: Dictionary) -> void:
@@ -779,6 +860,12 @@ func _model_bounds(node: Node3D, parent_transform: Transform3D) -> AABB:
 
 func _process(delta: float) -> void:
 	_poll_discovery(delta)
+	_update_host_arrow()
+	if guest_inventory_live and playable and not loading:
+		inventory_save_timer += delta
+		if inventory_save_timer >= INVENTORY_SAVE_INTERVAL:
+			inventory_save_timer = 0.0
+			_save_guest_inventory()
 	var weight := 1.0 - exp(-18.0 * delta)
 	var time := Time.get_ticks_msec() * 0.001
 	for id in avatars:
@@ -831,8 +918,9 @@ func _block_changed(position: Vector3, changed_radius: int) -> void:
 		return
 	var cell := Vector3i(position.floor())
 	if hosting:
+		pending_edits.erase(cell)
 		_record_edit(cell, block.id)
-	elif loaded_epoch == epoch and _inside(position, center, radius):
+	elif loaded_epoch == epoch:
 		_guest_edit.rpc_id(1, epoch, cell, block.id)
 
 
@@ -842,19 +930,25 @@ func _guest_edit(world_epoch: int, cell: Vector3i, block_id: int) -> void:
 	var point := Vector3(cell)
 	if not hosting or not playable or world_epoch != epoch or not positions.has(id):
 		return
-	if not _inside(point, player.global_position, radius) or point.distance_to(positions[id]) > 9.0:
+	if not block_types.has(block_id) or point.distance_to(positions[id]) > 9.0:
 		return
 	var now := Time.get_ticks_msec()
 	if now - int(last_edit_time.get(id, -1000)) < 45:
 		return
 	last_edit_time[id] = now
-	if _apply_edit(cell, block_id):
+	if not world.is_position_loaded(point):
+		_record_edit(cell, block_id)
+		pending_edits[cell] = block_id
+	elif _apply_edit(cell, block_id):
+		pending_edits.erase(cell)
 		_record_edit(cell, block_id)
 
 
 func _record_edit(cell: Vector3i, block_id: int) -> void:
 	if edits.size() >= MAX_EDITS and not edits.has(cell):
-		edits.erase(edits.keys()[0])
+		var oldest: Vector3i = edits.keys()[0]
+		edits.erase(oldest)
+		pending_edits.erase(oldest)
 	edits[cell] = block_id
 	for id in positions:
 		_edit_batch.rpc_id(id, epoch, {cell: block_id})
@@ -863,7 +957,10 @@ func _record_edit(cell: Vector3i, block_id: int) -> void:
 @rpc("authority", "call_remote", "reliable")
 func _edit_batch(world_epoch: int, batch: Dictionary) -> void:
 	if world_epoch == epoch:
-		pending_edits.merge(batch, true)
+		for cell in batch:
+			if pending_edits.size() >= MAX_EDITS and not pending_edits.has(cell):
+				pending_edits.erase(pending_edits.keys()[0])
+			pending_edits[cell] = batch[cell]
 
 
 func _flush_edits() -> void:
@@ -871,7 +968,8 @@ func _flush_edits() -> void:
 	for cell in pending_edits.keys():
 		if applied >= 32:
 			break
-		if _apply_edit(cell, pending_edits[cell]):
+		if world.is_position_loaded(Vector3(cell)):
+			_apply_edit(cell, pending_edits[cell])
 			pending_edits.erase(cell)
 			applied += 1
 
