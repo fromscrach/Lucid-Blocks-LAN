@@ -28,9 +28,15 @@ Players can explore independently in the host's current dimension. Each computer
 
 Guests have a small HUD arrow pointing toward the host. The host's arrow points toward the average position of guests in the current dimension and hides when nobody has joined. Guest inventory, hotbar, equipment, and fusion slots persist after death and reconnect. The mod stores those items on the guest's computer separately for each hosted world.
 
+When guests join or respawn, the mod repairs any Mudra or Sword they already carry and adds a Mudra, Sword, or Bubblebear Capsule they are missing if a hotbar or backpack slot is free.
+
+Guests use **Leave LAN World** in the pause menu. This saves their inventory and returns to the title screen without adding a local world to the save list. The host manages the world save.
+
+Aim at another player's avatar and use the normal **Attack** control to hit them in melee. PvP uses a fixed damage value with the game's armor and invulnerability rules. Projectiles still use the game's single-player behavior.
+
 ## Prototype limits
 
-Use a fresh test world. Guests generate terrain from the host's seed and receive recent ordinary block placements and breaks. Edits outside the host's loaded terrain are queued until the host loads those chunks during the session. Existing save edits, explosions, creatures, dropped items, and water and fire simulation can differ between computers. Each player gets a randomly chosen creature avatar for the session. A guest uses a separate local LAN save slot, which can persist if the game saves it.
+Use a fresh test world. Guests generate terrain from the host's seed and receive recent ordinary block placements and breaks. Edits outside the host's loaded terrain are queued until the host loads those chunks during the session. Existing save edits, explosions, creatures, dropped items, and water and fire simulation can differ between computers. Each player gets a randomly chosen creature avatar for the session.
 
 ## Build
 

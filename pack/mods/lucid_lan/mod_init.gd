@@ -6,12 +6,22 @@ const DISCOVERY_TAG := "lucid-lan-discovery-v1"
 const DISCOVERY_MULTICAST := "239.255.107.31"
 const DISCOVERY_INTERVAL := 1.25
 const DISCOVERY_EXPIRY_MS := 4500
-const PROTOCOL := 5
+const PROTOCOL := 6
 const MAX_EDITS := 8192
 const SEND_INTERVAL := 1.0 / 15.0
+const MELEE_REACH := 4.8
+const MELEE_DAMAGE := 2
+const MELEE_COOLDOWN_MS := 400
+const MELEE_HIT_RADIUS := 0.58
+const MELEE_BODY_OFFSET := Vector3(0, 0.8, 0)
 const INVENTORY_SAVE_INTERVAL := 5.0
 const INVENTORY_DIR := "user://lucid_lan_inventories"
 const INVENTORY_NODES := ["Inventory", "Hotbar", "Equipment", "FusionSource", "FusionResult"]
+const STARTER_ITEMS := [
+	"res://main/items/data/ropes/forever_hookshot.tres",
+	"res://main/items/data/tools/sword.tres",
+	"res://main/items/data/spawners/bubblebear_spawner.tres",
+]
 const REGISTER_KEYS := [
 	"world_seed", "dimension", "divine", "wrath", "upside_down",
 	"in_challenge", "in_ending", "in_torus", "challenge_attempts_remaining",
@@ -45,6 +55,7 @@ var creature_choices: Dictionary = {}
 var positions: Dictionary = {}
 var angles: Dictionary = {}
 var last_edit_time: Dictionary = {}
+var last_swing_time: Dictionary = {}
 var block_types: Dictionary = {}
 var edits: Dictionary = {}
 var pending_edits: Dictionary = {}
@@ -56,6 +67,8 @@ var guest_inventory_cache_key := ""
 var guest_inventory_cache: Dictionary = {}
 var inventory_save_pending := false
 var inventory_save_timer := 0.0
+var leaving_guest_world := false
+var original_quit_label := ""
 var host_arrow: Node2D
 var send_timer := 0.0
 var connect_deadline := 0
@@ -104,6 +117,9 @@ func _attach() -> void:
 	multiplayer.server_disconnected.connect(_server_disconnected)
 	_build_panel()
 	_build_host_arrow()
+	var save_list := main.get_node_or_null("UI/SaveFileMenu/%SaveFileVBoxContainer")
+	if save_list != null:
+		save_list.child_entered_tree.connect(func(entry: Node) -> void: _filter_guest_save_entry.call_deferred(entry))
 	_add_menu_entry("UI/MainMenu")
 	_add_menu_entry("UI/GameMenu")
 	print("Lucid LAN loaded. Open LAN Multiplayer from the title or pause menu.")
@@ -495,6 +511,7 @@ func _join_discovered_host(ip: String) -> void:
 
 func _peer_disconnected(id: int) -> void:
 	last_edit_time.erase(id)
+	last_swing_time.erase(id)
 	_drop_avatar(id)
 	if hosting:
 		_remove_peer.rpc(id)
@@ -557,6 +574,7 @@ func _world_playable() -> void:
 func _publish_world() -> void:
 	epoch += 1
 	angles.clear()
+	last_swing_time.clear()
 	world_config.clear()
 	var register: Resource = save_manager.loaded_file_register
 	for key in REGISTER_KEYS:
@@ -599,7 +617,7 @@ func _suspend_world() -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func _offer_world(new_epoch: int, config: Dictionary, spawn: Vector3) -> void:
-	if new_epoch <= epoch or not spawn.is_finite():
+	if leaving_guest_world or new_epoch <= epoch or not spawn.is_finite():
 		return
 	epoch = new_epoch
 	world_config = config
@@ -613,7 +631,7 @@ func _offer_world(new_epoch: int, config: Dictionary, spawn: Vector3) -> void:
 
 
 func _enter_host_world(target_epoch: int) -> void:
-	if peer == null or hosting or loading or target_epoch != epoch:
+	if peer == null or hosting or loading or leaving_guest_world or target_epoch != epoch:
 		return
 	loading = true
 	_status("Loading the host's world…")
@@ -630,6 +648,7 @@ func _enter_host_world(target_epoch: int) -> void:
 			register.set_data(key, world_config[key])
 	register.set_data("title", "LAN session")
 	register.set_data("lan_guest_world", true)
+	register.set_data("deleted", true)
 	register.set_data("progression_disabled", true)
 	var world_id: String = world_config.get("lan_world_id", "")
 	guest_inventory_key = world_id.sha256_text() if not world_id.is_empty() else ""
@@ -637,8 +656,11 @@ func _enter_host_world(target_epoch: int) -> void:
 	for key in saved_inventory:
 		save_manager.loaded_file.data[key] = saved_inventory[key]
 	save_manager.load_file(register, false)
+	_set_guest_quit_mode(true)
 	guest_inventory_live = not guest_inventory_key.is_empty()
 	inventory_save_timer = 0.0
+	_restock_guest_kit()
+	_save_guest_inventory()
 	player.global_position = host_position
 	player.velocity = Vector3.ZERO
 	main.get_node("UI/MainMenu").deactivate()
@@ -654,6 +676,81 @@ func _enter_host_world(target_epoch: int) -> void:
 		_enter_host_world.call_deferred(epoch)
 	else:
 		_status("Joined the host's world.")
+
+
+func _filter_guest_save_entry(entry: Node) -> void:
+	if not is_instance_valid(entry):
+		return
+	var register: Resource = entry.get("save_file_register")
+	if register != null and register.get_data("lan_guest_world", false):
+		entry.hide()
+
+
+func _set_guest_quit_mode(guest: bool) -> void:
+	var game_menu := main.get_node("UI/GameMenu")
+	var button: Button = game_menu.get_node("%QuitButton")
+	var original := Callable(main, "_on_game_menu_quit_requested")
+	if guest and not game_menu.quit_requested.is_connected(_leave_guest_world):
+		if game_menu.quit_requested.is_connected(original):
+			game_menu.quit_requested.disconnect(original)
+		original_quit_label = button.text
+		button.text = "leave LAN world"
+		game_menu.quit_requested.connect(_leave_guest_world)
+	elif not guest and game_menu.quit_requested.is_connected(_leave_guest_world):
+		game_menu.quit_requested.disconnect(_leave_guest_world)
+		if not game_menu.quit_requested.is_connected(original):
+			game_menu.quit_requested.connect(original)
+		button.text = original_quit_label
+
+
+func _leave_guest_world() -> void:
+	if leaving_guest_world or loading or not playable:
+		return
+	leaving_guest_world = true
+	var game_menu := main.get_node("UI/GameMenu")
+	var title_menu := main.get_node("UI/MainMenu")
+	var transition := main.get_node("TransitionLayer/Transition")
+	game_menu.deactivate()
+	await transition.open()
+	main.get_node("AudioManager").play_song(main.main_menu_music, 100)
+	title_menu.open()
+	game_menu.close()
+	await main.quit_game(false, false)
+	_set_guest_quit_mode(false)
+	await transition.close()
+	title_menu.activate()
+	leaving_guest_world = false
+
+
+func _restock_guest_kit() -> void:
+	var inventories: Array[Node] = []
+	for node_name in INVENTORY_NODES:
+		inventories.append(player.get_node("%" + node_name))
+	for path in STARTER_ITEMS:
+		var item: Resource = load(path)
+		if not _refill_owned_item(inventories, item):
+			_add_missing_item(item)
+
+
+func _refill_owned_item(inventories: Array[Node], item: Resource) -> bool:
+	for inventory in inventories:
+		for state in inventory.items:
+			if state == null or state.id != item.id or state.count == 0:
+				continue
+			state.durability = item.max_durability
+			return true
+	return false
+
+
+func _add_missing_item(item: Resource) -> void:
+	for name in ["Hotbar", "Inventory"]:
+		var inventory := player.get_node("%" + name)
+		var slot: int = inventory.items.find(null)
+		if slot >= 0:
+			var state: Object = ClassDB.instantiate("ItemState")
+			state.initialize(item)
+			inventory.set_item(slot, state)
+			return
 
 
 func _load_guest_inventory() -> Dictionary:
@@ -870,6 +967,8 @@ func _model_bounds(node: Node3D, parent_transform: Transform3D) -> AABB:
 func _process(delta: float) -> void:
 	_poll_discovery(delta)
 	_update_host_arrow()
+	if peer != null and Input.is_action_just_pressed("attack"):
+		_try_local_melee()
 	if guest_inventory_live and playable and not loading:
 		inventory_save_timer += delta
 		if inventory_save_timer >= INVENTORY_SAVE_INTERVAL:
@@ -916,7 +1015,96 @@ func _clear_presence() -> void:
 	positions.clear()
 	angles.clear()
 	last_edit_time.clear()
+	last_swing_time.clear()
 	creature_choices.clear()
+
+
+func _try_local_melee() -> void:
+	if peer == null or not playable or loading or host_suspended or panel.visible or get_tree().paused:
+		return
+	if (not hosting and loaded_epoch != epoch) or player.disabled or player.dead or not player.movement_enabled or player.is_interacting():
+		return
+	var mouse_handler := get_tree().root.get_node_or_null("MouseHandler")
+	if mouse_handler == null or not mouse_handler.fully_captured:
+		return
+	var ray: RayCast3D = player.get_node("%InteractRayCast3D")
+	ray.force_raycast_update()
+	var origin := ray.global_position
+	var endpoint := ray.to_global(ray.target_position)
+	var limit := minf(MELEE_REACH, origin.distance_to(endpoint))
+	if ray.is_colliding():
+		limit = minf(limit, origin.distance_to(ray.get_collision_point()))
+	endpoint = origin + origin.direction_to(endpoint) * limit
+	if hosting:
+		_resolve_melee(1, origin, endpoint)
+	else:
+		_request_melee.rpc_id(1, epoch, origin, endpoint)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _request_melee(world_epoch: int, origin: Vector3, endpoint: Vector3) -> void:
+	var id := multiplayer.get_remote_sender_id()
+	if hosting and playable and world_epoch == epoch and angles.has(id):
+		_resolve_melee(id, origin, endpoint)
+
+
+func _resolve_melee(attacker: int, origin: Vector3, endpoint: Vector3) -> void:
+	if not origin.is_finite() or not endpoint.is_finite():
+		return
+	var length := origin.distance_to(endpoint)
+	var feet: Vector3 = player.global_position if attacker == 1 else positions[attacker]
+	if length < 0.01 or length > MELEE_REACH + 0.02 or origin.distance_to(feet) > 2.5:
+		return
+	var now := Time.get_ticks_msec()
+	if now - int(last_swing_time.get(attacker, -MELEE_COOLDOWN_MS)) < MELEE_COOLDOWN_MS:
+		return
+	last_swing_time[attacker] = now
+	var targets := {1: player.global_position}
+	for id in angles:
+		targets[id] = positions[id]
+	targets.erase(attacker)
+	var impact := endpoint
+	var victim := 0
+	for id in targets:
+		var intersection: Variant = _melee_intersection(origin, impact, targets[id], MELEE_HIT_RADIUS)
+		if intersection is Vector3:
+			impact = intersection
+			victim = id
+	if victim == 0 or not _melee_path_clear(origin, impact):
+		return
+	if victim == 1:
+		_receive_melee(epoch, origin, endpoint)
+	else:
+		_receive_melee.rpc_id(victim, epoch, origin, endpoint)
+
+
+func _melee_intersection(origin: Vector3, endpoint: Vector3, feet: Vector3, hit_radius: float) -> Variant:
+	var center := feet + MELEE_BODY_OFFSET
+	if origin.distance_squared_to(center) <= hit_radius * hit_radius:
+		return origin
+	var hit := Geometry3D.segment_intersects_sphere(origin, endpoint, center, hit_radius)
+	return null if hit.is_empty() else hit[0]
+
+
+func _melee_path_clear(origin: Vector3, endpoint: Vector3) -> bool:
+	var steps := maxi(1, ceili(origin.distance_to(endpoint) * 10.0))
+	for step in range(1, steps):
+		var point := origin.lerp(endpoint, float(step) / steps)
+		if world.is_position_loaded(point) and world.is_block_solid_at(point):
+			return false
+	return true
+
+
+@rpc("authority", "call_remote", "reliable")
+func _receive_melee(world_epoch: int, origin: Vector3, endpoint: Vector3) -> void:
+	if not playable or loading or world_epoch != epoch or (not hosting and (loaded_epoch != epoch or host_suspended)):
+		return
+	if player.dead or player.disabled or player.direct_damage_cooldown or player.invincible or player.invincible_temporary:
+		return
+	var impact: Variant = _melee_intersection(origin, endpoint, player.global_position, MELEE_HIT_RADIUS + 0.2)
+	if not impact is Vector3 or not _melee_path_clear(origin, impact):
+		return
+	player.attacked(null, MELEE_DAMAGE, impact)
 
 
 func _block_changed(position: Vector3, changed_radius: int) -> void:
