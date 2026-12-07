@@ -26,7 +26,7 @@ If Windows Firewall prompts the host, allow access on **Private networks**. Game
 
 Players can explore independently in the host's current dimension. Each computer streams terrain around its own player. Guests receive a new world offer when the host finishes loading a dimension.
 
-Guests have a small HUD arrow pointing toward the host. Their inventory, hotbar, equipment, and fusion slots persist after death and reconnect. The mod stores those items on the guest's computer separately for each hosted world.
+Guests have a small HUD arrow pointing toward the host. The host's arrow points toward the average position of guests in the current dimension and hides when nobody has joined. Guest inventory, hotbar, equipment, and fusion slots persist after death and reconnect. The mod stores those items on the guest's computer separately for each hosted world.
 
 ## Prototype limits
 

@@ -509,7 +509,6 @@ func _hello(protocol: int, version: String) -> void:
 		_reject.rpc_id(id, "The host requires the same game and LAN mod versions.")
 		return
 	positions[id] = host_position
-	angles[id] = 0.0
 	if not creature_choices.has(id):
 		creature_choices[id] = randi_range(0, CREATURE_MODELS.size() - 1)
 	if playable:
@@ -557,6 +556,7 @@ func _world_playable() -> void:
 
 func _publish_world() -> void:
 	epoch += 1
+	angles.clear()
 	world_config.clear()
 	var register: Resource = save_manager.loaded_file_register
 	for key in REGISTER_KEYS:
@@ -730,10 +730,19 @@ func _build_host_arrow() -> void:
 func _update_host_arrow() -> void:
 	if host_arrow == null:
 		return
-	host_arrow.visible = peer != null and not hosting and playable and not loading and not host_suspended and loaded_epoch == epoch
+	var guest_world_ready := not host_suspended and loaded_epoch == epoch
+	var has_target := not angles.is_empty() if hosting else guest_world_ready
+	host_arrow.visible = peer != null and playable and not loading and has_target
 	if not host_arrow.visible:
 		return
-	var offset := host_position - player.global_position
+	var target := host_position
+	if hosting:
+		target = Vector3.ZERO
+		# A guest gets an angle only after sending a pose for the current world.
+		for id in angles:
+			target += positions[id]
+		target /= float(angles.size())
+	var offset := target - player.global_position
 	var camera := player.get_viewport().get_camera_3d()
 	var right := camera.global_basis.x if camera != null else player.get_node("%RotationPivot").global_basis.x as Vector3
 	right.y = 0.0
@@ -765,7 +774,7 @@ func _physics_process(delta: float) -> void:
 		_flush_edits()
 		host_position = player.global_position
 		var poses: Dictionary = {1: [host_position, yaw, creature_choices[1]]}
-		for id in positions:
+		for id in angles:
 			poses[id] = [positions[id], angles[id], creature_choices[id]]
 		for id in positions:
 			_snapshot.rpc_id(id, epoch, poses)
