@@ -36,7 +36,9 @@ Aim at another player's avatar and use the normal **Attack** control to hit them
 
 ## Prototype limits
 
-Use a fresh test world. Guests generate terrain from the host's seed and receive recent ordinary block placements and breaks. Edits outside the host's loaded terrain are queued until the host loads those chunks during the session. Existing save edits, explosions, creatures, dropped items, and water and fire simulation can differ between computers. Each player gets a randomly chosen creature avatar for the session.
+When guests join an existing world, they receive the host's modified terrain chunks for the current dimension before spawning. Each computer generates the remaining terrain from the host's seed. Ordinary block placements and breaks sync during play. Edits outside the host's loaded terrain are queued until the host loads those chunks during the session. Creatures, dropped items, and water and fire simulation can differ between computers. Each player gets a randomly chosen creature avatar for the session.
+
+Leylines use the host's story progress and challenge selection. A guest can use a Leyline while its area is loaded on the host. If it opens a challenge, everyone loads the same arena and follows the host back out. Story rewards are recorded in the host's save.
 
 ## Build
 

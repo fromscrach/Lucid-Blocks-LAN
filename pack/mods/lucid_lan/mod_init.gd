@@ -6,8 +6,19 @@ const DISCOVERY_TAG := "lucid-lan-discovery-v1"
 const DISCOVERY_MULTICAST := "239.255.107.31"
 const DISCOVERY_INTERVAL := 1.25
 const DISCOVERY_EXPIRY_MS := 4500
-const PROTOCOL := 6
+const PROTOCOL := 9
+const LEYLINE_SCENE := "res://main/world/living_block/cutscene_block/cutscene_block.tscn"
+const LEYLINE_BLOCK_ID := 32
+const CHALLENGE_DIMENSION := 4
+const LEYLINE_REQUEST_REACH := 6.5
 const MAX_EDITS := 8192
+const CHUNK_VOXELS := 16 * 16 * 16
+const CHUNK_BLOCK_BYTES := CHUNK_VOXELS * 4
+const CHUNK_WATER_AWAKE_BYTES := CHUNK_VOXELS / 64
+const CHUNK_SNAPSHOT_BYTES := CHUNK_BLOCK_BYTES + CHUNK_VOXELS * 2 + CHUNK_WATER_AWAKE_BYTES
+const CHUNKS_PER_TICK := 8
+const AIR_BLOCK_ID := 0
+const GUEST_EDITS_PER_SECOND := 128
 const SEND_INTERVAL := 1.0 / 15.0
 const MELEE_REACH := 4.8
 const MELEE_DAMAGE := 2
@@ -54,12 +65,16 @@ var avatar_targets: Dictionary = {}
 var creature_choices: Dictionary = {}
 var positions: Dictionary = {}
 var angles: Dictionary = {}
-var last_edit_time: Dictionary = {}
+var guest_edit_limits: Dictionary = {}
 var last_swing_time: Dictionary = {}
 var block_types: Dictionary = {}
 var edits: Dictionary = {}
 var pending_edits: Dictionary = {}
 var host_edits_by_dimension: Dictionary = {}
+var terrain_transfers: Dictionary = {}
+var guest_saved_chunks: Dictionary = {}
+var guest_world_edits: Dictionary = {}
+var guest_terrain_ready := false
 var applying_edit := false
 var guest_inventory_key := ""
 var guest_inventory_live := false
@@ -70,6 +85,8 @@ var inventory_save_timer := 0.0
 var leaving_guest_world := false
 var original_quit_label := ""
 var host_arrow: Node2D
+var leyline_notice: Label
+var leyline_notice_time := 0.0
 var send_timer := 0.0
 var connect_deadline := 0
 var host_suspended := false
@@ -109,14 +126,17 @@ func _attach() -> void:
 	save_manager = main.get_node("%SaveFileManager")
 	main.game_playable.connect(_world_playable)
 	main.game_quit.connect(_world_quit)
-	world.block_placed.connect(_block_changed)
-	world.block_broken.connect(_block_changed)
+	world.block_placed.connect(_block_placed)
+	world.block_broken.connect(_block_broken)
+	world.chunk_loaded.connect(func(coordinate: Vector3i) -> void: _restore_saved_leylines.call_deferred(coordinate, epoch))
+	get_tree().node_added.connect(_on_leyline_node_added)
 	multiplayer.peer_disconnected.connect(_peer_disconnected)
 	multiplayer.connected_to_server.connect(_connected)
 	multiplayer.connection_failed.connect(_connection_failed)
 	multiplayer.server_disconnected.connect(_server_disconnected)
 	_build_panel()
 	_build_host_arrow()
+	_build_leyline_notice()
 	var save_list := main.get_node_or_null("UI/SaveFileMenu/%SaveFileVBoxContainer")
 	if save_list != null:
 		save_list.child_entered_tree.connect(func(entry: Node) -> void: _filter_guest_save_entry.call_deferred(entry))
@@ -378,6 +398,10 @@ func _end_session(message: String) -> void:
 	edits = {}
 	pending_edits = {}
 	host_edits_by_dimension.clear()
+	terrain_transfers.clear()
+	guest_saved_chunks.clear()
+	guest_world_edits.clear()
+	guest_terrain_ready = false
 	_status(message)
 
 
@@ -510,7 +534,8 @@ func _join_discovered_host(ip: String) -> void:
 
 
 func _peer_disconnected(id: int) -> void:
-	last_edit_time.erase(id)
+	terrain_transfers.erase(id)
+	guest_edit_limits.erase(id)
 	last_swing_time.erase(id)
 	_drop_avatar(id)
 	if hosting:
@@ -552,6 +577,7 @@ func _world_quit() -> void:
 		auto_host_suppressed = false
 		return
 	if hosting:
+		terrain_transfers.clear()
 		_suspend_world.rpc()
 
 
@@ -582,6 +608,8 @@ func _publish_world() -> void:
 		if value != null:
 			world_config[key] = value
 	world_config["dimension"] = int(world.current_dimension)
+	if int(world.current_dimension) == CHALLENGE_DIMENSION:
+		world_config["leyline_challenge"] = str(main.get_node("%PlotManager").current_cutscene)
 	world_config["lan_world_id"] = str(register.get_data("uuid", ""))
 	var dimension_key := "%s/%s" % [world_config["lan_world_id"], world_config["dimension"]]
 	# The base game regenerates these dimensions when the host enters them.
@@ -597,6 +625,7 @@ func _publish_world() -> void:
 
 func _send_world(id: int) -> void:
 	_offer_world.rpc_id(id, epoch, world_config, host_position)
+	terrain_transfers[id] = {}
 	var batch: Dictionary = {}
 	for cell in edits:
 		batch[cell] = edits[cell]
@@ -605,6 +634,67 @@ func _send_world(id: int) -> void:
 			batch.clear()
 	if not batch.is_empty():
 		_edit_batch.rpc_id(id, epoch, batch)
+
+
+func _stream_saved_terrain() -> void:
+	if terrain_transfers.is_empty():
+		return
+	var snapshot: Dictionary = {}
+	var captured := false
+	for id in terrain_transfers.keys():
+		var transfer: Dictionary = terrain_transfers[id]
+		if transfer.is_empty():
+			if not captured:
+				if not world.is_all_loaded():
+					continue
+				# Native save data includes saved and unloaded modified chunks as well as live edits.
+				world.save_data(snapshot, "")
+				captured = true
+			var saved_world: Dictionary = snapshot["world"]
+			transfer = {"world": saved_world, "coordinates": saved_world["chunk_block"].keys(), "next": 0}
+			terrain_transfers[id] = transfer
+		var keys: Array = transfer.coordinates
+		var next: int = transfer.next
+		var end := mini(next + CHUNKS_PER_TICK, keys.size())
+		for index in range(next, end):
+			var coordinate: Vector3i = keys[index]
+			var saved_world: Dictionary = transfer.world
+			var blocks: PackedInt32Array = saved_world["chunk_block"][coordinate]
+			# Native chunk loading reads all four arrays together.
+			var data := blocks.to_byte_array()
+			data.append_array(saved_world["chunk_water"][coordinate])
+			data.append_array(saved_world["chunk_water_awake"][coordinate])
+			data.append_array(saved_world["chunk_fire"][coordinate])
+			var bytes := data.compress(FileAccess.COMPRESSION_ZSTD)
+			_saved_chunk.rpc_id(id, epoch, coordinate, bytes)
+		if end == keys.size():
+			_terrain_complete.rpc_id(id, epoch, keys.size())
+			terrain_transfers.erase(id)
+		else:
+			transfer.next = end
+
+
+@rpc("authority", "call_remote", "reliable")
+func _saved_chunk(world_epoch: int, coordinate: Vector3i, bytes: PackedByteArray) -> void:
+	if world_epoch != epoch or guest_terrain_ready or bytes.is_empty() or bytes.size() > CHUNK_SNAPSHOT_BYTES * 2:
+		return
+	var raw := bytes.decompress(CHUNK_SNAPSHOT_BYTES, FileAccess.COMPRESSION_ZSTD)
+	if raw.size() == CHUNK_SNAPSHOT_BYTES:
+		guest_saved_chunks[coordinate] = raw
+		connect_deadline = Time.get_ticks_msec() + 30000
+
+
+@rpc("authority", "call_remote", "reliable")
+func _terrain_complete(world_epoch: int, chunk_count: int) -> void:
+	if world_epoch != epoch or guest_terrain_ready:
+		return
+	if guest_saved_chunks.size() != chunk_count:
+		_end_session("Could not receive all of the host's saved terrain.")
+		return
+	connect_deadline = 0
+	guest_terrain_ready = true
+	if not loading:
+		_enter_host_world.call_deferred(world_epoch)
 
 
 @rpc("authority", "call_remote", "reliable")
@@ -619,25 +709,35 @@ func _suspend_world() -> void:
 func _offer_world(new_epoch: int, config: Dictionary, spawn: Vector3) -> void:
 	if leaving_guest_world or new_epoch <= epoch or not spawn.is_finite():
 		return
+	if int(config.get("dimension", -1)) == CHALLENGE_DIMENSION:
+		var challenge: String = config.get("leyline_challenge", "")
+		if challenge.is_empty() or not main.get_node("%PlotManager").cutscenes.has(challenge):
+			_end_session("The host did not provide a valid Leyline challenge room.")
+			return
 	epoch = new_epoch
 	world_config = config
 	host_position = spawn
 	follow_world = true
-	connect_deadline = 0
+	connect_deadline = Time.get_ticks_msec() + 30000
+	guest_saved_chunks.clear()
+	guest_world_edits.clear()
+	guest_terrain_ready = false
 	pending_edits.clear()
-	_close_panel()
-	if not loading:
-		_enter_host_world.call_deferred(new_epoch)
+	_status("Receiving the host's saved terrain…")
 
 
 func _enter_host_world(target_epoch: int) -> void:
-	if peer == null or hosting or loading or leaving_guest_world or target_epoch != epoch:
+	if peer == null or hosting or loading or leaving_guest_world or target_epoch != epoch or not guest_terrain_ready:
 		return
 	loading = true
+	_close_panel()
 	_status("Loading the host's world…")
 	if playable:
 		await main.quit_game(false, false)
 	if peer == null:
+		loading = false
+		return
+	if not guest_terrain_ready:
 		loading = false
 		return
 	target_epoch = epoch
@@ -655,7 +755,9 @@ func _enter_host_world(target_epoch: int) -> void:
 	var saved_inventory := _load_guest_inventory()
 	for key in saved_inventory:
 		save_manager.loaded_file.data[key] = saved_inventory[key]
+	_seed_guest_leyline(save_manager.loaded_file)
 	save_manager.load_file(register, false)
+	_apply_saved_terrain()
 	_set_guest_quit_mode(true)
 	guest_inventory_live = not guest_inventory_key.is_empty()
 	inventory_save_timer = 0.0
@@ -676,6 +778,130 @@ func _enter_host_world(target_epoch: int) -> void:
 		_enter_host_world.call_deferred(epoch)
 	else:
 		_status("Joined the host's world.")
+
+
+func _seed_guest_leyline(file: Resource) -> void:
+	if int(world_config.get("dimension", -1)) == CHALLENGE_DIMENSION:
+		var challenge: String = world_config.get("leyline_challenge", "")
+		if not challenge.is_empty():
+			file.set_data("plot/current_cutscene", challenge, true)
+
+
+func _apply_saved_terrain() -> void:
+	var blocks: Dictionary[Vector3i, PackedInt32Array] = {}
+	var water: Dictionary[Vector3i, PackedByteArray] = {}
+	var water_awake: Dictionary[Vector3i, PackedByteArray] = {}
+	var fire: Dictionary[Vector3i, PackedByteArray] = {}
+	var awake_start := CHUNK_BLOCK_BYTES + CHUNK_VOXELS
+	var fire_start := awake_start + CHUNK_WATER_AWAKE_BYTES
+	for coordinate in guest_saved_chunks:
+		var data: PackedByteArray = guest_saved_chunks[coordinate]
+		blocks[coordinate] = data.slice(0, CHUNK_BLOCK_BYTES).to_int32_array()
+		water[coordinate] = data.slice(CHUNK_BLOCK_BYTES, awake_start)
+		water_awake[coordinate] = data.slice(awake_start, fire_start)
+		fire[coordinate] = data.slice(fire_start)
+	world.load_region({"chunk_block": blocks, "chunk_water": water, "chunk_water_awake": water_awake, "chunk_fire": fire})
+	pending_edits = guest_world_edits.duplicate()
+
+
+func _restore_saved_leylines(coordinate: Vector3i, world_epoch: int) -> void:
+	if peer == null or hosting or not follow_world or world_epoch != epoch:
+		return
+	if int(world.current_dimension) != int(world_config.get("dimension", -1)) or not guest_saved_chunks.has(coordinate):
+		return
+	var data: PackedByteArray = guest_saved_chunks[coordinate]
+	var blocks := data.slice(0, CHUNK_BLOCK_BYTES).to_int32_array()
+	var index := blocks.find(LEYLINE_BLOCK_ID)
+	while index >= 0:
+		@warning_ignore("integer_division")
+		var cell := coordinate + Vector3i(index % 16, index / 256, (index / 16) % 16)
+		if _is_leyline_cell(cell) and not is_instance_valid(world.get_living_block_at(Vector3(cell))):
+			var scene: PackedScene = load(LEYLINE_SCENE)
+			var leyline: Node3D = scene.instantiate()
+			leyline.position = Vector3(cell)
+			get_tree().root.add_child(leyline)
+			leyline.register()
+		index = blocks.find(LEYLINE_BLOCK_ID, index + 1)
+
+
+func _on_leyline_node_added(node: Node) -> void:
+	if peer != null and not hosting and follow_world and node.scene_file_path == LEYLINE_SCENE:
+		_show_guest_leyline.call_deferred(node)
+
+
+func _show_guest_leyline(node: Node) -> void:
+	if is_instance_valid(node) and peer != null and not hosting and follow_world:
+		node.get_node("%Sphere").show()
+		node.get_node("%Light").show()
+		node.get_node("%GlitchParticles").emitting = true
+
+
+func _is_leyline_cell(cell: Vector3i) -> bool:
+	var point := Vector3(cell)
+	if not world.is_position_loaded(point):
+		return false
+	var block: Resource = world.get_block_type_at(point)
+	return block != null and block.id == LEYLINE_BLOCK_ID
+
+
+func _try_guest_leyline() -> void:
+	if hosting or not playable or loading or host_suspended or loaded_epoch != epoch or panel.visible or get_tree().paused:
+		return
+	if player.disabled or player.dead or not player.movement_enabled or player.is_crouching or player.is_breaking_block:
+		return
+	var mouse_handler := get_tree().root.get_node_or_null("MouseHandler")
+	if mouse_handler == null or not mouse_handler.fully_captured or not player.is_action_pressed_safe("interact"):
+		return
+	var data: Dictionary = player.get_interact_data()
+	if not data.has("target_position"):
+		return
+	var cell := Vector3i(data.target_position)
+	if _is_leyline_cell(cell):
+		player.consumed_actions.append("interact")
+		_request_leyline.rpc_id(1, epoch, cell)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _request_leyline(world_epoch: int, cell: Vector3i) -> void:
+	var id := multiplayer.get_remote_sender_id()
+	if not hosting or not playable or world_epoch != epoch or not angles.has(id):
+		return
+	if (Vector3(cell) + Vector3.ONE * 0.5).distance_to(positions[id]) > LEYLINE_REQUEST_REACH:
+		return
+	if get_tree().paused or player.disabled:
+		_leyline_message.rpc_id(id, "Wait for the host to finish their current action.")
+		return
+	if not world.is_position_loaded(Vector3(cell)):
+		_leyline_message.rpc_id(id, "The host needs to load this Leyline's area first.")
+		return
+	if not _is_leyline_cell(cell):
+		return
+	var leyline: Node = world.get_living_block_at(Vector3(cell))
+	if not is_instance_valid(leyline) or not leyline.can_currently_interact(player):
+		_leyline_message.rpc_id(id, "This Leyline is unavailable in the host's world.")
+		return
+	_leyline_message.rpc_id(id, "The host is opening the Leyline.")
+	leyline.interact(player)
+
+
+func _build_leyline_notice() -> void:
+	leyline_notice = Label.new()
+	leyline_notice.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	leyline_notice.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	leyline_notice.add_theme_font_size_override("font_size", 10)
+	leyline_notice.hide()
+	main.get_node("UI").add_child(leyline_notice)
+	leyline_notice.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
+	leyline_notice.position.y -= 40
+
+
+@rpc("authority", "call_remote", "reliable")
+func _leyline_message(message: String) -> void:
+	leyline_notice.text = message
+	leyline_notice.reset_size()
+	leyline_notice.position.x = (get_viewport().get_visible_rect().size.x - leyline_notice.size.x) * 0.5
+	leyline_notice_time = 4.0
+	leyline_notice.show()
 
 
 func _filter_guest_save_entry(entry: Node) -> void:
@@ -868,6 +1094,7 @@ func _physics_process(delta: float) -> void:
 	send_timer = 0.0
 	var yaw: float = player.get_node("%RotationPivot").global_rotation.y
 	if hosting:
+		_stream_saved_terrain()
 		_flush_edits()
 		host_position = player.global_position
 		var poses: Dictionary = {1: [host_position, yaw, creature_choices[1]]}
@@ -969,6 +1196,12 @@ func _process(delta: float) -> void:
 	_update_host_arrow()
 	if peer != null and Input.is_action_just_pressed("attack"):
 		_try_local_melee()
+	if peer != null and InputMap.has_action("interact") and Input.is_action_just_pressed("interact"):
+		_try_guest_leyline()
+	if leyline_notice_time > 0.0:
+		leyline_notice_time -= delta
+		if leyline_notice_time <= 0.0:
+			leyline_notice.hide()
 	if guest_inventory_live and playable and not loading:
 		inventory_save_timer += delta
 		if inventory_save_timer >= INVENTORY_SAVE_INTERVAL:
@@ -1014,7 +1247,7 @@ func _clear_presence() -> void:
 	_clear_avatars()
 	positions.clear()
 	angles.clear()
-	last_edit_time.clear()
+	guest_edit_limits.clear()
 	last_swing_time.clear()
 	creature_choices.clear()
 
@@ -1107,18 +1340,30 @@ func _receive_melee(world_epoch: int, origin: Vector3, endpoint: Vector3) -> voi
 	player.attacked(null, MELEE_DAMAGE, impact)
 
 
-func _block_changed(position: Vector3, changed_radius: int) -> void:
-	if peer == null or loading or not playable or applying_edit or changed_radius != 1:
+func _block_placed(position: Vector3, changed_radius: int) -> void:
+	if not _sync_single_block(changed_radius):
 		return
 	var block: Resource = world.get_block_type_at(position)
-	if block == null:
-		return
+	if block != null:
+		_send_local_edit(position, block.id)
+
+
+func _block_broken(position: Vector3, changed_radius: int) -> void:
+	if _sync_single_block(changed_radius):
+		_send_local_edit(position, AIR_BLOCK_ID)
+
+
+func _sync_single_block(changed_radius: int) -> bool:
+	return peer != null and playable and not loading and not applying_edit and changed_radius == 1
+
+
+func _send_local_edit(position: Vector3, block_id: int) -> void:
 	var cell := Vector3i(position.floor())
 	if hosting:
 		pending_edits.erase(cell)
-		_record_edit(cell, block.id)
+		_record_edit(cell, block_id)
 	elif loaded_epoch == epoch:
-		_guest_edit.rpc_id(1, epoch, cell, block.id)
+		_guest_edit.rpc_id(1, epoch, cell, block_id)
 
 
 @rpc("any_peer", "call_remote", "reliable")
@@ -1127,12 +1372,16 @@ func _guest_edit(world_epoch: int, cell: Vector3i, block_id: int) -> void:
 	var point := Vector3(cell)
 	if not hosting or not playable or world_epoch != epoch or not positions.has(id):
 		return
-	if not block_types.has(block_id) or point.distance_to(positions[id]) > 9.0:
+	if (block_id != AIR_BLOCK_ID and not block_types.has(block_id)) or point.distance_to(positions[id]) > 9.0:
 		return
 	var now := Time.get_ticks_msec()
-	if now - int(last_edit_time.get(id, -1000)) < 45:
+	var window: Array = guest_edit_limits.get(id, [now, 0])
+	if now - int(window[0]) >= 1000:
+		window = [now, 0]
+	if int(window[1]) >= GUEST_EDITS_PER_SECOND:
 		return
-	last_edit_time[id] = now
+	window[1] += 1
+	guest_edit_limits[id] = window
 	if not world.is_position_loaded(point):
 		_record_edit(cell, block_id)
 		pending_edits[cell] = block_id
@@ -1155,6 +1404,9 @@ func _record_edit(cell: Vector3i, block_id: int) -> void:
 func _edit_batch(world_epoch: int, batch: Dictionary) -> void:
 	if world_epoch == epoch:
 		for cell in batch:
+			if guest_world_edits.size() >= MAX_EDITS and not guest_world_edits.has(cell):
+				guest_world_edits.erase(guest_world_edits.keys()[0])
+			guest_world_edits[cell] = batch[cell]
 			if pending_edits.size() >= MAX_EDITS and not pending_edits.has(cell):
 				pending_edits.erase(pending_edits.keys()[0])
 			pending_edits[cell] = batch[cell]
@@ -1166,24 +1418,32 @@ func _flush_edits() -> void:
 		if applied >= 32:
 			break
 		if world.is_position_loaded(Vector3(cell)):
-			_apply_edit(cell, pending_edits[cell])
+			var success := _apply_edit(cell, pending_edits[cell])
 			pending_edits.erase(cell)
+			if hosting and not success:
+				var current: Resource = world.get_block_type_at(Vector3(cell))
+				if current != null:
+					_record_edit(cell, current.id)
 			applied += 1
 
 
 func _apply_edit(cell: Vector3i, block_id: int) -> bool:
 	var point := Vector3(cell)
-	if not block_types.has(block_id) or not world.is_position_loaded(point):
+	if (block_id != AIR_BLOCK_ID and not block_types.has(block_id)) or not world.is_position_loaded(point):
 		return false
 	var current: Resource = world.get_block_type_at(point)
 	if current == null:
 		return false
 	if current.id == block_id:
 		return true
+	if hosting and current.unbreakable and not main.get("creative"):
+		return false
 	applying_edit = true
-	if block_id == 0:
-		world.break_block_at(point, false, false)
-	elif not current.unbreakable:
-		world.place_block_at(point, block_types[block_id], false, false)
+	# Incoming updates describe the final cell. A skipped intermediate break
+	# must not prevent a replacement from clearing the old block.
+	if current.id != AIR_BLOCK_ID:
+		world.break_block_at(point, false, true)
+	if block_id != AIR_BLOCK_ID:
+		world.place_block_at(point, block_types[block_id], false, true)
 	applying_edit = false
 	return world.get_block_type_at(point).id == block_id
